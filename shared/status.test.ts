@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { effectiveBeat, estimate, pillLabel, stopFromStore, type CacheStatus } from "./status.ts";
+import { describe as describeStatus, effectiveBeat, estimate, liveFromStore, pillLabel, stopFromStore, type CacheStatus, type Live } from "./status.ts";
 
 const MIN = 60_000;
 const NOW = Date.UTC(2026, 10, 10, 6, 0, 0);
@@ -15,6 +15,8 @@ function status(over: Partial<CacheStatus> = {}, beat: Partial<CacheStatus["beat
     cachebeatLoaded: true,
     defaultOn: true,
     stop: null,
+    sessionId: "S1",
+    live: null,
     beat: { state: "unknown", intervalMin: null, at: null, report: null, ...beat },
     ...over,
   };
@@ -82,4 +84,169 @@ test("stopFromStore picks the folder's newest entry, ignoring junk", () => {
 test("an on reply with no timestamp is unknown, since its age cannot be told", () => {
   const s = status({ defaultOn: null }, { state: "on", intervalMin: 4, at: null });
   assert.equal(effectiveBeat(s, NOW), "unknown");
+});
+
+test("legacy path: a self-stop older than the session's last real request is a leftover from another session", () => {
+  const s = status({ stop: { at: NOW - 20 * 3_600_000, why: "nothing to keep warm" }, lastRequestAt: NOW - MIN, cachebeatLoaded: true, defaultOn: true });
+  assert.equal(effectiveBeat(s, NOW), "default-on");
+});
+
+test("legacy path: a self-stop after the last real request still wins", () => {
+  const s = status({ stop: { at: NOW - MIN, why: "x" }, lastRequestAt: NOW - 10 * MIN });
+  assert.equal(effectiveBeat(s, NOW), "stopped");
+});
+
+const SINCE = NOW - 3 * 3_600_000;
+function live(over: Partial<Live> = {}): Live {
+  return { enabled: true, paused: false, stopped: null, intervalMin: 12, stopAfterHours: 8, since: SINCE, ...over };
+}
+
+test("live stopped shows the live reason and time, even with a newer foreign legacy stop", () => {
+  const s = status({ live: live({ enabled: false, stopped: { at: NOW - 5 * MIN, why: "cache not served" } }), stop: { at: NOW - MIN, why: "other session" } });
+  const d = describeStatus(s, NOW);
+  assert.equal(d.beat, "stopped");
+  assert.equal(d.row, "stopped itself 5m ago: cache not served");
+  assert.match(d.label ?? "", /beats stopped/);
+});
+
+test("live stopped with no legacy stop still shows stopped", () => {
+  const s = status({ live: live({ enabled: false, stopped: { at: NOW - MIN, why: "x" } }), stop: null });
+  assert.equal(describeStatus(s, NOW).beat, "stopped");
+});
+
+test("live off with no replies is off and never says default", () => {
+  const s = status({ live: live({ enabled: false }), defaultOn: true });
+  const d = describeStatus(s, NOW);
+  assert.equal(d.beat, "off");
+  assert.equal(d.row, "off");
+  assert.doesNotMatch(d.label ?? "", /default|\?/);
+});
+
+test("live on but paused (a resumed session): no beat countdown, only the cache timing, and a cold cache says cold", () => {
+  const cold = describeStatus(status({ live: live({ paused: true, intervalMin: 50 }), ttl: "5m", lastRequestAt: NOW - 116 * MIN }), NOW);
+  assert.equal(cold.beat, "on");
+  assert.equal(cold.label, "cache cold");
+  assert.equal(cold.row, "on, waits for your next turn");
+  assert.equal(cold.estimate.nextBeatAt, null);
+  const warm = describeStatus(status({ live: live({ paused: true }), ttl: "5m", lastRequestAt: NOW - 2 * MIN }), NOW);
+  assert.equal(warm.label, "5m \u00b7 3m");
+  assert.equal(warm.estimate.nextBeatAt, null);
+  const running = describeStatus(status({ live: live({ paused: false, intervalMin: 4 }), ttl: "5m", lastRequestAt: NOW - 2 * MIN }), NOW);
+  assert.notEqual(running.estimate.nextBeatAt, null);
+});
+
+test("a 0.9.5 live record with no paused field reads as not paused; a malformed one is rejected", () => {
+  const rec = { v: 1, enabled: true, stopped: null, intervalMin: 4, stopAfterHours: 8, since: 1, updatedAt: 2 };
+  assert.equal(liveFromStore({ "live.S": rec }, "S")?.paused, false);
+  assert.equal(liveFromStore({ "live.S": { ...rec, paused: true } }, "S")?.paused, true);
+  assert.equal(liveFromStore({ "live.S": { ...rec, paused: "yes" } }, "S"), null);
+});
+
+test("live on past the estimated deadline keeps cache timing, never beats stopped", () => {
+  const warm = describeStatus(status({ live: live(), lastRequestAt: NOW - 8.5 * 3_600_000 }), NOW);
+  assert.equal(warm.beat, "on");
+  assert.equal(warm.label, "1h \u00b7 30m");
+  assert.equal(warm.row, "on, every 12m");
+  const cold = describeStatus(status({ live: live(), lastRequestAt: NOW - 10 * 3_600_000 }), NOW);
+  assert.equal(cold.label, "cache cold");
+  assert.doesNotMatch(cold.row, /stopped/);
+});
+
+test("live interval and stop-after come from live, not an old reply", () => {
+  const s = status({ live: live({ intervalMin: 12, stopAfterHours: 12 }), lastRequestAt: NOW - MIN }, { state: "on", intervalMin: 4, at: NOW - 2 * MIN });
+  const d = describeStatus(s, NOW);
+  assert.equal(d.row, "on, every 12m");
+  assert.equal(d.estimate.intervalMin, 12);
+  assert.equal(d.estimate.beatsStopAt, NOW - MIN + 12 * 3_600_000);
+});
+
+test("a live record beats a stale off reply and an on-by-default guess (resume case)", () => {
+  const s = status({ live: live() }, { state: "off", intervalMin: null, at: NOW - 5 * 3_600_000 });
+  assert.equal(describeStatus(s, NOW).beat, "on");
+});
+
+test("a report older than since, or untimed, is hidden; a newer one shows", () => {
+  const rep = (at: number | null) => ({ at, beats: 3, nextIn: "2m" });
+  const mk = (at: number | null) => status({ live: live() }, { state: "on", at, report: rep(at) });
+  assert.equal(describeStatus(mk(SINCE - MIN), NOW).report, null);
+  assert.equal(describeStatus(mk(null), NOW).report, null);
+  assert.equal(describeStatus(mk(SINCE + MIN), NOW).report?.beats, 3);
+});
+
+test("unknown cache facts: no ttl or request gives 'cache ?' and keeps the live row", () => {
+  const s = status({ live: live(), ttl: null, lastRequestAt: null });
+  const d = describeStatus(s, NOW);
+  assert.equal(d.label, "cache ?");
+  assert.equal(d.row, "on, every 12m");
+  assert.equal(d.estimate.phase, "unknown");
+  assert.equal(describeStatus(status({ supported: false }), NOW).label, null);
+});
+
+test("legacy describe: (default) appears only on the legacy path", () => {
+  const off = status({ defaultOn: false });
+  assert.equal(describeStatus(off, NOW).row, "off (default)");
+  const unknown = status({ defaultOn: null });
+  assert.equal(describeStatus(unknown, NOW).row, "unknown, press Sync exact state");
+  assert.equal(describeStatus(status(), NOW).row, "on by default (not synced yet)");
+  const stopped = status({ stop: { at: NOW - MIN, why: "w" } });
+  assert.equal(describeStatus(stopped, NOW).row, "stopped itself 1m ago: w");
+  const on = status({}, { state: "on", intervalMin: 4, at: NOW - MIN, report: { at: NOW - MIN, beats: 1, nextIn: null } });
+  assert.equal(describeStatus(on, NOW).row, "on, every 4m");
+  assert.equal(describeStatus(on, NOW).report?.beats, 1);
+});
+
+test("liveFromStore validates the record and the key", () => {
+  const rec = { v: 1, enabled: true, stopped: null, intervalMin: 12, stopAfterHours: 8, since: 5, updatedAt: 9 };
+  assert.deepEqual(liveFromStore({ "live.S1": rec }, "S1"), { enabled: true, paused: false, stopped: null, intervalMin: 12, stopAfterHours: 8, since: 5, updatedAt: 9 });
+  assert.equal(liveFromStore({ "live.S1": rec }, "S2"), null);
+  assert.equal(liveFromStore(null, "S1"), null);
+  const bad: unknown[] = [
+    { ...rec, v: 2 },
+    { ...rec, enabled: "yes" },
+    { ...rec, stopped: { at: "x", why: "w" } },
+    { ...rec, stopped: { at: 1 } },
+    { ...rec, intervalMin: 0 },
+    { ...rec, intervalMin: "12" },
+    { ...rec, stopAfterHours: -1 },
+    { ...rec, since: null },
+    { ...rec, updatedAt: undefined },
+    "junk",
+    7,
+  ];
+  for (const b of bad) assert.equal(liveFromStore({ "live.S1": b }, "S1"), null, JSON.stringify(b));
+  const stopped = { ...rec, enabled: false, stopped: { at: 3, why: "w" } };
+  assert.deepEqual(liveFromStore({ "live.S1": stopped }, "S1")?.stopped, { at: 3, why: "w" });
+});
+
+test("legacy stop: a newer off reply, including 'already off', keeps stopped", () => {
+  for (const state of ["off"] as const) {
+    const s = status({ stop: { at: NOW - 2 * MIN, why: "w" }, lastRequestAt: NOW - 10 * MIN }, { state, at: NOW - MIN, report: { at: NOW - MIN, beats: null, nextIn: null } });
+    assert.equal(effectiveBeat(s, NOW), "stopped");
+    const d = describeStatus(s, NOW);
+    assert.equal(d.beat, "stopped");
+    assert.equal(d.row, "stopped itself 2m ago: w");
+    assert.match(d.label ?? "", /stopped/);
+  }
+});
+
+test("legacy stop: a newer on reply gives on", () => {
+  const s = status({ stop: { at: NOW - 5 * MIN, why: "w" }, lastRequestAt: NOW - 10 * MIN }, { state: "on", intervalMin: 4, at: NOW - MIN });
+  assert.equal(effectiveBeat(s, NOW), "on");
+  const d = describeStatus(s, NOW);
+  assert.equal(d.row, "on, every 4m");
+  assert.doesNotMatch(d.label ?? "", /stopped/);
+});
+
+test("legacy stop: an older on reply keeps stopped", () => {
+  const s = status({ stop: { at: NOW - MIN, why: "w" }, lastRequestAt: NOW - 10 * MIN }, { state: "on", intervalMin: 4, at: NOW - 5 * MIN });
+  assert.equal(describeStatus(s, NOW).beat, "stopped");
+});
+
+test("legacy stop: an untimed reply never clears it", () => {
+  for (const state of ["on", "off"] as const) {
+    const s = status({ stop: { at: NOW - MIN, why: "w" }, lastRequestAt: NOW - 10 * MIN }, { state, intervalMin: 4, at: null });
+    const d = describeStatus(s, NOW);
+    assert.equal(d.beat, "stopped");
+    assert.equal(d.row, "stopped itself 1m ago: w");
+  }
 });

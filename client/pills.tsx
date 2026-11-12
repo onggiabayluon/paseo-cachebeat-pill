@@ -1,10 +1,12 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
-import { cacheStatusRpc, effectiveBeat, estimate, pillLabel, type CacheStatus } from "../shared/status";
-import { HeartFilled, HeartOutline } from "./heart";
-import { takeQueuedCommand } from "./pending";
-import { CachePopover } from "./popover";
+import { cacheStatusRpc, describe, type CacheStatus } from "../shared/status.ts";
+import { HeartFilled, HeartOutline } from "./heart.tsx";
+import { takeQueuedCommand } from "./pending.ts";
+import { CachePopover } from "./popover.tsx";
+import { createRunnerSet } from "./refresher.ts";
 
 const POLL_MS = 20_000;
+const GAP_MS = 2000;
 
 interface Tracked {
   workspaceId: string;
@@ -21,12 +23,26 @@ export function contributeCachePills(client: PluginClientContext): () => void {
   const lifetime = new AbortController();
   const agentStatus = new Map<string, string>();
   const synced = new Set<string>();
+  // Every status read goes through the agent's runner: one call in flight, bursts merged.
+  const runners = createRunnerSet<CacheStatus>({
+    run: (agentId) => client.rpc(cacheStatusRpc, { agentId }),
+    apply: (agentId, status) => applyStatus(agentId, status),
+    gapMs: GAP_MS,
+  });
+
+  /** Delayed callbacks come through here, so they only ever reach the currently tracked entry. */
+  function refreshLater(agentId: string, ms: number): void {
+    setTimeout(() => {
+      if (!lifetime.signal.aborted) runners.request(agentId);
+    }, ms);
+  }
 
   function drop(agentId: string): void {
+    runners.drop(agentId);
     tracked.get(agentId)?.registration?.remove();
     tracked.delete(agentId);
     agentStatus.delete(agentId);
-    synced.delete(agentId);
+    for (const key of [...synced]) if (key.startsWith(`${agentId}:`)) synced.delete(key);
   }
 
   /**
@@ -36,39 +52,33 @@ export function contributeCachePills(client: PluginClientContext): () => void {
    * timeline transformer keeps the exchange out of the chat.
    */
   function syncOnce(agentId: string, status: CacheStatus): void {
+    const key = `${agentId}:${status.sessionId}`;
     const needed =
+      status.live === null &&
       status.supported &&
       status.cachebeatLoaded &&
       status.beat.state === "unknown" &&
       status.defaultOn !== null &&
       status.lastRequestAt !== null;
-    if (!needed || agentStatus.get(agentId) !== "idle" || synced.has(agentId)) return;
-    synced.add(agentId);
+    if (!needed || agentStatus.get(agentId) !== "idle" || synced.has(key)) return;
+    synced.add(key);
     client.paseo.agents
       .ref(agentId)
       .send("/cachebeat")
-      .then(() => setTimeout(() => void refresh(agentId), 2500))
+      .then(() => refreshLater(agentId, 2500))
       .catch((error: unknown) => console.error("[cachebeat-pill] background sync failed", error));
   }
 
-  async function refresh(agentId: string): Promise<void> {
+  function applyStatus(agentId: string, status: CacheStatus): void {
     const entry = tracked.get(agentId);
     if (!entry || lifetime.signal.aborted) return;
-    let status: CacheStatus;
-    try {
-      status = await client.rpc(cacheStatusRpc, { agentId });
-    } catch {
-      return; // the next tick tries again
-    }
     syncOnce(agentId, status);
-    const now = Date.now();
-    const label = pillLabel(status, estimate(status, now), now);
+    const { label, beat } = describe(status, Date.now());
     if (label === null) {
       entry.registration?.remove();
       entry.registration = null;
       return;
     }
-    const beat = effectiveBeat(status, now);
     const icon = beat === "on" || beat === "default-on" ? HeartFilled : HeartOutline;
     if (entry.registration) {
       entry.registration.update({ label, title: pillTitle(status), icon });
@@ -93,7 +103,7 @@ export function contributeCachePills(client: PluginClientContext): () => void {
     if (text === undefined) return;
     try {
       await client.paseo.agents.ref(agentId).send(text);
-      setTimeout(() => void refresh(agentId), 2500);
+      refreshLater(agentId, 2500);
     } catch (error) {
       console.error("[cachebeat-pill] queued command failed", error);
     }
@@ -104,7 +114,8 @@ export function contributeCachePills(client: PluginClientContext): () => void {
     agentStatus.set(agent.id, agent.status);
     if (tracked.has(agent.id)) return;
     tracked.set(agent.id, { workspaceId: agent.workspaceId, registration: null });
-    void refresh(agent.id);
+    runners.track(agent.id);
+    runners.request(agent.id);
   }
 
   void client.paseo.agents
@@ -119,7 +130,7 @@ export function contributeCachePills(client: PluginClientContext): () => void {
           const update = message.payload;
           if (update.kind === "upsert") {
             track(update.agent);
-            if (tracked.has(update.agent.id)) void refresh(update.agent.id);
+            runners.request(update.agent.id);
             if (update.agent.status !== "running") void flushQueued(update.agent.id);
             return;
           }
@@ -134,12 +145,13 @@ export function contributeCachePills(client: PluginClientContext): () => void {
     });
 
   const timer = setInterval(() => {
-    for (const agentId of tracked.keys()) void refresh(agentId);
+    for (const agentId of tracked.keys()) runners.request(agentId);
   }, POLL_MS);
 
   return () => {
     lifetime.abort();
     clearInterval(timer);
     for (const agentId of [...tracked.keys()]) drop(agentId);
+    runners.dispose();
   };
 }

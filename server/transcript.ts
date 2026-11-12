@@ -1,7 +1,7 @@
-import { open, readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { parseBeatReply, stopFromStore, type CacheStatus, type Ttl } from "../shared/status";
+import { liveFromStore, parseBeatReply, stopFromStore, type CacheStatus, type Live, type Ttl } from "../shared/status.ts";
 
 const TAIL_BYTES = 6 * 1024 * 1024;
 
@@ -26,13 +26,54 @@ async function claudeRoots(): Promise<string[]> {
   return [...dirs].map((dir) => join(dir, "projects"));
 }
 
-/** cachebeat's `defaultOn` setting, or null when its settings file does not exist. */
-export async function readDefaultOn(): Promise<boolean | null> {
-  const dir = join(claudeDir(), "plugins", "store");
+/**
+ * The plugin store dir of the Claude profile that holds `transcriptPath` (<profile>/projects/<slug>/<id>.jsonl),
+ * resolved through symlinks (~/.claude-minimal/plugins points at ~/.claude/plugins). Null when it does not exist.
+ */
+export async function profileStore(transcriptPath: string): Promise<string | null> {
   try {
-    const name = (await readdir(dir)).find((entry) => entry.startsWith("cachebeat_") && entry.endsWith(".json"));
-    if (name === undefined) return null;
-    const store = JSON.parse(await readFile(join(dir, name), "utf8")) as { settings?: { defaultOn?: unknown } };
+    return await realpath(join(dirname(dirname(dirname(transcriptPath))), "plugins", "store"));
+  } catch {
+    return null;
+  }
+}
+
+async function cachebeatStoreFiles(dir: string): Promise<string[]> {
+  try {
+    return (await readdir(dir)).filter((entry) => entry.startsWith("cachebeat_") && entry.endsWith(".json")).map((name) => join(dir, name));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The state cachebeat last published for `sessionId`. When several store files hold it the newest `updatedAt`
+ * wins; a malformed record counts as absent.
+ */
+export async function readLive(transcriptPath: string, sessionId: string): Promise<Live | null> {
+  const dir = await profileStore(transcriptPath);
+  if (dir === null) return null;
+  let newest: (Live & { updatedAt: number }) | null = null;
+  for (const file of await cachebeatStoreFiles(dir)) {
+    try {
+      const found = liveFromStore(JSON.parse(await readFile(file, "utf8")), sessionId);
+      if (found && (newest === null || found.updatedAt > newest.updatedAt)) newest = found;
+    } catch {
+      // unreadable or half-written store: no signal from it
+    }
+  }
+  if (newest === null) return null;
+  const { updatedAt: _updatedAt, ...live } = newest;
+  return live;
+}
+
+/** cachebeat's `defaultOn` setting, or null when its settings file does not exist. */
+export async function readDefaultOn(transcriptPath: string): Promise<boolean | null> {
+  const dir = (await profileStore(transcriptPath)) ?? join(claudeDir(), "plugins", "store");
+  try {
+    const [file] = await cachebeatStoreFiles(dir);
+    if (file === undefined) return null;
+    const store = JSON.parse(await readFile(file, "utf8")) as { settings?: { defaultOn?: unknown } };
     return typeof store.settings?.defaultOn === "boolean" ? store.settings.defaultOn : false;
   } catch {
     return null;
@@ -40,8 +81,9 @@ export async function readDefaultOn(): Promise<boolean | null> {
 }
 
 /**
- * The newest record of cachebeat stopping itself in `cwd`, from the `stops` key of its store in every
- * Claude profile dir. Null when none, or when no store is readable.
+ * Legacy path, for a cachebeat that publishes no `live.*` record: the newest record of cachebeat stopping
+ * itself in `cwd`, from the `stops` key of its store in every Claude profile dir. Null when none, or when no
+ * store is readable.
  */
 export async function readStop(cwd: string): Promise<{ at: number; why: string } | null> {
   let newest: { at: number; why: string } | null = null;
@@ -144,6 +186,11 @@ function listsCachebeatTools(entry: Record<string, unknown>): boolean {
 const SCAN_CHUNK = 4 * 1024 * 1024;
 const scans = new Map<string, ReplyScan>();
 
+/** Drops the reply scan cached for a transcript the pill no longer follows. */
+export function forgetScan(path: string): void {
+  scans.delete(path);
+}
+
 /**
  * Newest genuine cachebeat reply in the whole transcript. A long session pushes its last reply far
  * out of any tail window, so the file is read once and afterwards only the bytes appended since.
@@ -219,7 +266,7 @@ interface Usage {
 /** Reads cache facts for one session from the tail of its Claude Code transcript. */
 export async function readCacheStatus(
   path: string,
-): Promise<Omit<CacheStatus, "supported" | "reason" | "defaultOn" | "stop"> & { cachebeatMissing: boolean }> {
+): Promise<Omit<CacheStatus, "supported" | "reason" | "defaultOn" | "stop" | "sessionId" | "live"> & { cachebeatMissing: boolean }> {
   const lines = await readTail(path);
   let model: string | null = null;
   let cachedTokens: number | null = null;

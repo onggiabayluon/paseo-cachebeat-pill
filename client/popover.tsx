@@ -2,18 +2,17 @@ import { type PluginButtonContentProps, useAgent, usePaseo, useRpc } from "@getp
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { queueCommand } from "./pending";
+import { queueCommand } from "./pending.ts";
 import {
   cacheStatusRpc,
   costs,
-  effectiveBeat,
-  estimate,
+  describe,
   formatClock,
   formatDuration,
   formatMoney,
   formatTokens,
   type CacheStatus,
-} from "../shared/status";
+} from "../shared/status.ts";
 
 const PRESETS = [10, 30, 50] as const;
 
@@ -85,11 +84,11 @@ export function CachePopover(props: PluginButtonContentProps) {
     );
   }
 
-  const est = estimate(status, now);
+  const view = describe(status, now);
+  const est = view.estimate;
   const cost = costs(status);
-  const beatState = effectiveBeat(status, now);
-  const on = beatState === "on";
-  const defaultOn = beatState === "default-on";
+  const on = view.beat === "on";
+  const defaultOn = view.beat === "default-on";
   const phaseColor =
     est.phase === "warm" ? theme.colors.statusSuccess : est.phase === "cold" ? theme.colors.statusDanger : theme.colors.statusWarning;
   const phaseText = est.phase === "warm" ? "Warm" : est.phase === "cold" ? "Cold" : "Unknown";
@@ -106,7 +105,7 @@ export function CachePopover(props: PluginButtonContentProps) {
     try {
       await paseo.agents.ref(agentId).send(text);
       setNote(`Sent ${text}. The status refreshes in a few seconds.`);
-      setTimeout(() => void query.refetch(), 2500);
+      setTimeout(() => void query.refetch({ cancelRefetch: false }), 2500);
     } catch (error) {
       setNote(error instanceof Error ? error.message : "Could not send the command.");
     } finally {
@@ -138,7 +137,7 @@ export function CachePopover(props: PluginButtonContentProps) {
   }
 
   const last = status.lastRequestAt;
-  const report = status.beat.report;
+  const report = view.report;
   const reportAge = report?.at != null ? formatDuration(now - report.at) : null;
 
   return (
@@ -153,20 +152,7 @@ export function CachePopover(props: PluginButtonContentProps) {
       <Row k="Cached context" v={status.cachedTokens === null ? "unknown" : `${formatTokens(status.cachedTokens)} tokens`} />
       <Row k="Last request" v={last === null ? "none yet" : `${formatDuration(now - last)} ago (${formatClock(last)})`} />
       <View style={styles.rule} />
-      <Row
-        k="Cachebeat"
-        v={
-          beatState === "stopped" && status.stop
-            ? `stopped itself ${formatDuration(now - status.stop.at)} ago: ${status.stop.why}`
-            : beatState === "unknown"
-              ? "unknown, press Sync exact state"
-              : defaultOn
-                ? "on by default (not synced yet)"
-              : on
-                ? `on, every ${est.intervalMin ?? status.beat.intervalMin ?? "?"}m`
-                : `off${status.beat.state === "unknown" ? " (default)" : ""}`
-        }
-      />
+      <Row k="Cachebeat" v={view.row} />
       {est.nextBeatAt !== null ? (
         <Row k="Next beat (est.)" v={`in ${formatDuration(est.nextBeatAt - now)} (${formatClock(est.nextBeatAt)})`} />
       ) : null}

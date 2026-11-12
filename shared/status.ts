@@ -10,6 +10,18 @@ export const STOP_AFTER_HOURS = 8;
 
 export type Ttl = keyof typeof TTL_MIN;
 
+/** What cachebeat last published for one conversation (store key `live.<sessionId>`). */
+const liveSchema = z.object({
+  enabled: z.boolean(),
+  /** Beats wait for the session's next turn (a resume, a model switch): on, but no beat runs yet. Absent in 0.9.5 records. */
+  paused: z.boolean().default(false),
+  stopped: z.object({ at: z.number(), why: z.string() }).nullable(),
+  intervalMin: z.number().positive(),
+  stopAfterHours: z.number().positive(),
+  since: z.number(),
+});
+export type Live = z.infer<typeof liveSchema>;
+
 export const cacheStatusSchema = z.object({
   /** True for a Claude agent whose transcript could be read. */
   supported: z.boolean(),
@@ -30,6 +42,10 @@ export const cacheStatusSchema = z.object({
   defaultOn: z.boolean().nullable(),
   /** cachebeat stopped itself in this session's folder (it records `stops` in its store); null when it did not. */
   stop: z.object({ at: z.number(), why: z.string() }).nullable(),
+  /** The conversation's id as Paseo reports it; null while unknown. */
+  sessionId: z.string().nullable(),
+  /** The state cachebeat last published for this conversation; null for a cachebeat that does not publish. */
+  live: liveSchema.nullable(),
   beat: z.object({
     state: z.enum(["on", "off", "unknown"]),
     intervalMin: z.number().nullable(),
@@ -54,14 +70,35 @@ export function stopFromStore(store: unknown, cwd: string): { at: number; why: s
   return typeof entry?.at === "number" && typeof entry.why === "string" ? { at: entry.at, why: entry.why } : null;
 }
 
+const liveRecordSchema = liveSchema.extend({ v: z.literal(1), updatedAt: z.number() });
+
 /**
- * What the pill may claim about beating. "stopped": cachebeat recorded stopping itself, after the latest
+ * The record cachebeat published under `live.<sessionId>`, validated; null when absent or malformed.
+ * `updatedAt` is kept so several store files can be compared.
+ */
+export function liveFromStore(store: unknown, sessionId: string): (Live & { updatedAt: number }) | null {
+  if (typeof store !== "object" || store === null) return null;
+  const parsed = liveRecordSchema.safeParse((store as Record<string, unknown>)[`live.${sessionId}`]);
+  if (!parsed.success) return null;
+  const { v: _v, ...rest } = parsed.data;
+  return rest;
+}
+
+/**
+ * What the pill may claim about beating. A published `live` state is the truth; the rest is the legacy path
+ * for a cachebeat that publishes nothing. "stopped": cachebeat recorded stopping itself, after the latest
  * `/cachebeat` reply. "on" only from a reply that is not stale. With no usable reply, a default of off is
  * "off"; a loaded cachebeat whose default is on is "default-on" (labelled as a default, never as a confirmed
  * "on"); anything else is "unknown": the pill never assumes on.
  */
 export function effectiveBeat(s: CacheStatus, now: number): "on" | "off" | "unknown" | "stopped" | "default-on" {
-  if (s.stop !== null && (s.beat.at === null || s.stop.at > s.beat.at)) return "stopped";
+  if (s.live !== null) return s.live.stopped !== null ? "stopped" : s.live.enabled ? "on" : "off";
+  // Legacy path. The store keys a stop by folder and a new session does not clear it, so a stop older than this session's
+  // last real request is another session's leftover, not this session's state.
+  const stopApplies = s.stop !== null && (s.lastRequestAt === null || s.stop.at >= s.lastRequestAt);
+  // A stop holds until a newer, timed "on" reply: an "off" or status-only reply, or an untimed one, never clears it.
+  const reenabled = s.stop !== null && s.beat.state === "on" && s.beat.at !== null && s.beat.at > s.stop.at;
+  if (s.stop !== null && stopApplies && !reenabled) return "stopped";
   if (s.beat.state === "off") return "off";
   if (s.beat.state === "on" && s.beat.at !== null && now - s.beat.at <= STALE_REPLY_MS) return "on";
   // No trusted reply: no reply, a stale or untimed "on".
@@ -90,12 +127,13 @@ export function estimate(s: CacheStatus, now: number): Estimate {
   if (!s.supported || s.ttl === null || s.lastRequestAt === null) return unknown;
   const ttlMs = TTL_MIN[s.ttl] * 60_000;
   const last = s.lastRequestAt;
-  const intervalMin = s.beat.intervalMin ?? AUTO_BEAT_MIN[s.ttl];
-  if (effectiveBeat(s, now) !== "on") {
+  const intervalMin = s.live?.intervalMin ?? s.beat.intervalMin ?? AUTO_BEAT_MIN[s.ttl];
+  // Paused beats do nothing until the next turn: only the cache itself can be estimated.
+  if (effectiveBeat(s, now) !== "on" || s.live?.paused === true) {
     const expiresAt = last + ttlMs;
     return { phase: now < expiresAt ? "warm" : "cold", expiresAt, nextBeatAt: null, beatsStopAt: null, intervalMin: null };
   }
-  const stopAt = last + STOP_AFTER_HOURS * 3_600_000;
+  const stopAt = last + (s.live?.stopAfterHours ?? STOP_AFTER_HOURS) * 3_600_000;
   if (now >= stopAt) {
     const expiresAt = stopAt + ttlMs;
     return { phase: now < expiresAt ? "warm" : "cold", expiresAt, nextBeatAt: null, beatsStopAt: stopAt, intervalMin };
@@ -163,6 +201,36 @@ export function pillLabel(s: CacheStatus, est: Estimate, now: number): string | 
   return beat === "default-on" ? `${label} \u00b7 beat (default)` : label;
 }
 
+export interface Description {
+  beat: "on" | "off" | "unknown" | "stopped" | "default-on";
+  /** The pill text; null hides the pill. */
+  label: string | null;
+  /** The popover's "Cachebeat" line. */
+  row: string;
+  intervalMin: number | null;
+  estimate: Estimate;
+  /** The last `/cachebeat` status line report, when it may still describe this conversation. */
+  report: CacheStatus["beat"]["report"];
+}
+
+/** Every pill and popover claim about cachebeat comes from here. */
+export function describe(s: CacheStatus, now: number): Description {
+  const beat = effectiveBeat(s, now);
+  const est = estimate(s, now);
+  const intervalMin = est.intervalMin ?? s.live?.intervalMin ?? s.beat.intervalMin;
+  let row: string;
+  if (beat === "stopped") {
+    const stop = s.live !== null ? s.live.stopped : s.stop;
+    row = stop ? `stopped itself ${formatDuration(now - stop.at)} ago: ${stop.why}` : "stopped";
+  } else if (beat === "unknown") row = "unknown, press Sync exact state";
+  else if (beat === "default-on") row = "on by default (not synced yet)";
+  else if (beat === "on") row = s.live?.paused === true ? "on, waits for your next turn" : `on, every ${intervalMin ?? "?"}m`;
+  else row = s.live === null && s.beat.state === "unknown" ? "off (default)" : "off";
+  const rep = s.beat.report;
+  const report = s.live !== null && rep !== null && (rep.at === null || rep.at < s.live.since) ? null : rep;
+  return { beat, label: pillLabel(s, est, now), row, intervalMin: intervalMin ?? null, estimate: est, report };
+}
+
 function cacheLabel(s: CacheStatus, est: Estimate, now: number): string | null {
   if (!s.supported) return null;
   if (est.phase === "unknown") return "cache ?";
@@ -171,7 +239,8 @@ function cacheLabel(s: CacheStatus, est: Estimate, now: number): string | null {
   }
   if (effectiveBeat(s, now) === "on") {
     if (est.nextBeatAt !== null) return formatDuration(est.nextBeatAt - now);
-    return est.phase === "warm" ? "beats stopped" : "cache cold";
+    // An estimate never overrides a published state: live-on keeps showing the cache timing.
+    if (s.live === null) return est.phase === "warm" ? "beats stopped" : "cache cold";
   }
   if (est.phase === "cold") return "cache cold";
   return `${s.ttl} \u00b7 ${formatDuration((est.expiresAt ?? now) - now)}`;
