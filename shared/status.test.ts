@@ -250,3 +250,14 @@ test("legacy stop: an untimed reply never clears it", () => {
     assert.equal(d.row, "stopped itself 1m ago: w");
   }
 });
+
+test("isBeating: true only when on, not paused, and the cache is not cold", () => {
+  const base = { ttl: "5m" as const, lastRequestAt: NOW - 2 * MIN };
+  assert.equal(describeStatus(status({ live: live({ intervalMin: 4 }), ...base }), NOW).isBeating, true);
+  assert.equal(describeStatus(status({ live: live({ paused: true }), ...base }), NOW).isBeating, false);
+  assert.equal(describeStatus(status({ live: live({ paused: true }), ttl: "5m", lastRequestAt: NOW - 116 * MIN }), NOW).isBeating, false);
+  assert.equal(describeStatus(status({ live: live(), lastRequestAt: NOW - 10 * 3_600_000 }), NOW).isBeating, false);
+  const stopped = live({ enabled: false, stopped: { at: NOW - MIN, why: "x" } });
+  assert.equal(describeStatus(status({ live: stopped, ...base }), NOW).isBeating, false);
+  assert.equal(describeStatus(status({ live: live({ enabled: false }), ...base }), NOW).isBeating, false);
+});

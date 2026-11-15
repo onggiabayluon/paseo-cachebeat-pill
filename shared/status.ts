@@ -209,6 +209,8 @@ export interface Description {
   row: string;
   intervalMin: number | null;
   estimate: Estimate;
+  /** True only while cachebeat is actively keeping the cache warm: on (or default-on), not paused, estimate not cold. */
+  isBeating: boolean;
   /** The last `/cachebeat` status line report, when it may still describe this conversation. */
   report: CacheStatus["beat"]["report"];
 }
@@ -228,7 +230,8 @@ export function describe(s: CacheStatus, now: number): Description {
   else row = s.live === null && s.beat.state === "unknown" ? "off (default)" : "off";
   const rep = s.beat.report;
   const report = s.live !== null && rep !== null && (rep.at === null || rep.at < s.live.since) ? null : rep;
-  return { beat, label: pillLabel(s, est, now), row, intervalMin: intervalMin ?? null, estimate: est, report };
+  const isBeating = (beat === "on" || beat === "default-on") && s.live?.paused !== true && est.phase !== "cold";
+  return { beat, label: pillLabel(s, est, now), row, intervalMin: intervalMin ?? null, estimate: est, isBeating, report };
 }
 
 function cacheLabel(s: CacheStatus, est: Estimate, now: number): string | null {

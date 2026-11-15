@@ -73,13 +73,13 @@ export function contributeCachePills(client: PluginClientContext): () => void {
     const entry = tracked.get(agentId);
     if (!entry || lifetime.signal.aborted) return;
     syncOnce(agentId, status);
-    const { label, beat } = describe(status, Date.now());
+    const { label, isBeating } = describe(status, Date.now());
     if (label === null) {
       entry.registration?.remove();
       entry.registration = null;
       return;
     }
-    const icon = beat === "on" || beat === "default-on" ? HeartFilled : HeartOutline;
+    const icon = isBeating ? HeartFilled : HeartOutline;
     if (entry.registration) {
       entry.registration.update({ label, title: pillTitle(status), icon });
       return;
