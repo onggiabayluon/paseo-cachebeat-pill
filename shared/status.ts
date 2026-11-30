@@ -22,6 +22,14 @@ const liveSchema = z.object({
 });
 export type Live = z.infer<typeof liveSchema>;
 
+/**
+ * What cachebeat published for one conversation under `warm.<sessionId>`: its beat count and when the cache was last
+ * found warm, by a beat or by a request. Unlike `live.<sessionId>` it outlives the Claude process (Paseo collects an
+ * idle agent's process and resumes it later), so a warm record with no live record beside it means the process is gone.
+ */
+const warmSchema = z.object({ beats: z.number().int().nonnegative(), at: z.number().nullable() });
+export type Warm = z.infer<typeof warmSchema>;
+
 export const cacheStatusSchema = z.object({
   /** True for a Claude agent whose transcript could be read. */
   supported: z.boolean(),
@@ -46,6 +54,8 @@ export const cacheStatusSchema = z.object({
   sessionId: z.string().nullable(),
   /** The state cachebeat last published for this conversation; null for a cachebeat that does not publish. */
   live: liveSchema.nullable(),
+  /** The beat count and last warm time cachebeat published; null for a cachebeat that does not publish them, or before anything warmed the cache. */
+  warm: warmSchema.nullable(),
   beat: z.object({
     state: z.enum(["on", "off", "unknown"]),
     intervalMin: z.number().nullable(),
@@ -84,14 +94,57 @@ export function liveFromStore(store: unknown, sessionId: string): (Live & { upda
   return rest;
 }
 
+const warmRecordSchema = warmSchema.extend({ v: z.literal(1), updatedAt: z.number() });
+
+/** The record cachebeat published under `warm.<sessionId>`, validated; null when absent or malformed. */
+export function warmFromStore(store: unknown, sessionId: string): (Warm & { updatedAt: number }) | null {
+  if (typeof store !== "object" || store === null) return null;
+  const parsed = warmRecordSchema.safeParse((store as Record<string, unknown>)[`warm.${sessionId}`]);
+  if (!parsed.success) return null;
+  const { v: _v, ...rest } = parsed.data;
+  return rest;
+}
+
+/**
+ * True when cachebeat published a warm record for the conversation but no live one: the Claude process exited (Paseo
+ * collects an idle agent's process), so no beat can run until the next message resumes it. A process killed hard leaves
+ * its live record behind and cannot be told apart from a running one.
+ */
+function isProcessGone(s: CacheStatus): boolean {
+  return s.warm !== null && s.live === null;
+}
+
+/** When the cache was last warm for all the pill can tell: the later of the last request and the last warm time cachebeat published. */
+function lastWarmAt(s: CacheStatus): number | null {
+  const times = [s.lastRequestAt, s.warm?.at ?? null].filter((x): x is number => x !== null);
+  return times.length === 0 ? null : Math.max(...times);
+}
+
+/**
+ * A session with cachebeat loaded but no `/cachebeat` reply is asked once, while idle, so the card can show exact state.
+ * Never one that publishes its state (the record says it), and never one whose process is gone: the message would resume it.
+ */
+export function shouldSyncOnce(s: CacheStatus): boolean {
+  return (
+    s.live === null &&
+    s.warm === null &&
+    s.supported &&
+    s.cachebeatLoaded &&
+    s.beat.state === "unknown" &&
+    s.defaultOn !== null &&
+    s.lastRequestAt !== null
+  );
+}
+
 /**
  * What the pill may claim about beating. A published `live` state is the truth; the rest is the legacy path
  * for a cachebeat that publishes nothing. "stopped": cachebeat recorded stopping itself, after the latest
  * `/cachebeat` reply. "on" only from a reply that is not stale. With no usable reply, a default of off is
  * "off"; a loaded cachebeat whose default is on is "default-on" (labelled as a default, never as a confirmed
- * "on"); anything else is "unknown": the pill never assumes on.
+ * "on"); anything else is "unknown": the pill never assumes on. "gone": the Claude process exited, whatever it said last.
  */
-export function effectiveBeat(s: CacheStatus, now: number): "on" | "off" | "unknown" | "stopped" | "default-on" {
+export function effectiveBeat(s: CacheStatus, now: number): "on" | "off" | "unknown" | "stopped" | "default-on" | "gone" {
+  if (isProcessGone(s)) return "gone";
   if (s.live !== null) return s.live.stopped !== null ? "stopped" : s.live.enabled ? "on" : "off";
   // Legacy path. The store keys a stop by folder and a new session does not clear it, so a stop older than this session's
   // last real request is another session's leftover, not this session's state.
@@ -121,16 +174,20 @@ export interface Estimate {
   intervalMin: number | null;
 }
 
-/** Estimates the cache and beat timeline from the last real request. Beats themselves are not observable. */
+/**
+ * Estimates the cache and beat timeline. The lapse counts from the later of the last real request and the last warm
+ * time cachebeat published (beats are not in the transcript); the beat schedule counts from the last real request.
+ */
 export function estimate(s: CacheStatus, now: number): Estimate {
   const unknown: Estimate = { phase: "unknown", expiresAt: null, nextBeatAt: null, beatsStopAt: null, intervalMin: null };
-  if (!s.supported || s.ttl === null || s.lastRequestAt === null) return unknown;
+  const warmAt = lastWarmAt(s);
+  if (!s.supported || s.ttl === null || s.lastRequestAt === null && warmAt === null) return unknown;
   const ttlMs = TTL_MIN[s.ttl] * 60_000;
-  const last = s.lastRequestAt;
+  const last = s.lastRequestAt ?? (warmAt as number);
   const intervalMin = s.live?.intervalMin ?? s.beat.intervalMin ?? AUTO_BEAT_MIN[s.ttl];
   // Paused beats do nothing until the next turn: only the cache itself can be estimated.
   if (effectiveBeat(s, now) !== "on" || s.live?.paused === true) {
-    const expiresAt = last + ttlMs;
+    const expiresAt = (warmAt as number) + ttlMs;
     return { phase: now < expiresAt ? "warm" : "cold", expiresAt, nextBeatAt: null, beatsStopAt: null, intervalMin: null };
   }
   const stopAt = last + (s.live?.stopAfterHours ?? STOP_AFTER_HOURS) * 3_600_000;
@@ -202,7 +259,7 @@ export function pillLabel(s: CacheStatus, est: Estimate, now: number): string | 
 }
 
 export interface Description {
-  beat: "on" | "off" | "unknown" | "stopped" | "default-on";
+  beat: "on" | "off" | "unknown" | "stopped" | "default-on" | "gone";
   /** The pill text; null hides the pill. */
   label: string | null;
   /** The popover's "Cachebeat" line. */
@@ -211,6 +268,12 @@ export interface Description {
   estimate: Estimate;
   /** True only while cachebeat is actively keeping the cache warm: on (or default-on), not paused, estimate not cold. */
   isBeating: boolean;
+  /** The conversation's beat count, carried across processes by cachebeat; null when it publishes none. */
+  beats: number | null;
+  /** When the cache was last warm: the later of the last request and the last warm time cachebeat published. */
+  lastWarmAt: number | null;
+  /** The Claude process exited, so no beat can run until the next message resumes it. */
+  processGone: boolean;
   /** The last `/cachebeat` status line report, when it may still describe this conversation. */
   report: CacheStatus["beat"]["report"];
 }
@@ -221,7 +284,8 @@ export function describe(s: CacheStatus, now: number): Description {
   const est = estimate(s, now);
   const intervalMin = est.intervalMin ?? s.live?.intervalMin ?? s.beat.intervalMin;
   let row: string;
-  if (beat === "stopped") {
+  if (beat === "gone") row = "Claude process is gone: no beats until your next message";
+  else if (beat === "stopped") {
     const stop = s.live !== null ? s.live.stopped : s.stop;
     row = stop ? `stopped itself ${formatDuration(now - stop.at)} ago: ${stop.why}` : "stopped";
   } else if (beat === "unknown") row = "unknown, press Sync exact state";
@@ -229,14 +293,29 @@ export function describe(s: CacheStatus, now: number): Description {
   else if (beat === "on") row = s.live?.paused === true ? "on, waits for your next turn" : `on, every ${intervalMin ?? "?"}m`;
   else row = s.live === null && s.beat.state === "unknown" ? "off (default)" : "off";
   const rep = s.beat.report;
-  const report = s.live !== null && rep !== null && (rep.at === null || rep.at < s.live.since) ? null : rep;
+  // A published beat count is the conversation's whole count; a reply's own is only the current process's, which a resume starts at 0.
+  const report = s.warm !== null || (s.live !== null && rep !== null && (rep.at === null || rep.at < s.live.since)) ? null : rep;
   const isBeating = (beat === "on" || beat === "default-on") && s.live?.paused !== true && est.phase !== "cold";
-  return { beat, label: pillLabel(s, est, now), row, intervalMin: intervalMin ?? null, estimate: est, isBeating, report };
+  return {
+    beat,
+    label: pillLabel(s, est, now),
+    row,
+    intervalMin: intervalMin ?? null,
+    estimate: est,
+    isBeating,
+    beats: s.warm?.beats ?? null,
+    lastWarmAt: lastWarmAt(s),
+    processGone: beat === "gone",
+    report,
+  };
 }
 
 function cacheLabel(s: CacheStatus, est: Estimate, now: number): string | null {
   if (!s.supported) return null;
   if (est.phase === "unknown") return "cache ?";
+  if (effectiveBeat(s, now) === "gone") {
+    return est.phase === "warm" ? `no beats \u00b7 ${formatDuration((est.expiresAt ?? now) - now)}` : "cache cold";
+  }
   if (effectiveBeat(s, now) === "stopped") {
     return est.phase === "warm" ? `beats stopped \u00b7 ${formatDuration((est.expiresAt ?? now) - now)}` : "cache cold";
   }

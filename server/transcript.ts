@@ -1,7 +1,7 @@
 import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { liveFromStore, parseBeatReply, stopFromStore, type CacheStatus, type Live, type Ttl } from "../shared/status.ts";
+import { liveFromStore, parseBeatReply, stopFromStore, warmFromStore, type CacheStatus, type Live, type Ttl, type Warm } from "../shared/status.ts";
 
 const TAIL_BYTES = 6 * 1024 * 1024;
 
@@ -65,6 +65,22 @@ export async function readLive(transcriptPath: string, sessionId: string): Promi
   if (newest === null) return null;
   const { updatedAt: _updatedAt, ...live } = newest;
   return live;
+}
+
+/** The beat count and last warm time cachebeat published for `sessionId`; the newest `updatedAt` wins across store files. */
+export async function readWarm(transcriptPath: string, sessionId: string): Promise<Warm | null> {
+  const dir = await profileStore(transcriptPath);
+  if (dir === null) return null;
+  let newest: (Warm & { updatedAt: number }) | null = null;
+  for (const file of await cachebeatStoreFiles(dir)) {
+    try {
+      const found = warmFromStore(JSON.parse(await readFile(file, "utf8")), sessionId);
+      if (found && (newest === null || found.updatedAt > newest.updatedAt)) newest = found;
+    } catch {
+      // unreadable or half-written store: no signal from it
+    }
+  }
+  return newest === null ? null : { beats: newest.beats, at: newest.at };
 }
 
 /** cachebeat's `defaultOn` setting, or null when its settings file does not exist. */
@@ -266,7 +282,7 @@ interface Usage {
 /** Reads cache facts for one session from the tail of its Claude Code transcript. */
 export async function readCacheStatus(
   path: string,
-): Promise<Omit<CacheStatus, "supported" | "reason" | "defaultOn" | "stop" | "sessionId" | "live"> & { cachebeatMissing: boolean }> {
+): Promise<Omit<CacheStatus, "supported" | "reason" | "defaultOn" | "stop" | "sessionId" | "live" | "warm"> & { cachebeatMissing: boolean }> {
   const lines = await readTail(path);
   let model: string | null = null;
   let cachedTokens: number | null = null;

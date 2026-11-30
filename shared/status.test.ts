@@ -1,6 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { describe as describeStatus, effectiveBeat, estimate, liveFromStore, pillLabel, stopFromStore, type CacheStatus, type Live } from "./status.ts";
+import {
+  describe as describeStatus,
+  effectiveBeat,
+  estimate,
+  liveFromStore,
+  pillLabel,
+  shouldSyncOnce,
+  stopFromStore,
+  warmFromStore,
+  type CacheStatus,
+  type Live,
+} from "./status.ts";
 
 const MIN = 60_000;
 const NOW = Date.UTC(2026, 10, 10, 6, 0, 0);
@@ -17,6 +28,7 @@ function status(over: Partial<CacheStatus> = {}, beat: Partial<CacheStatus["beat
     stop: null,
     sessionId: "S1",
     live: null,
+    warm: null,
     beat: { state: "unknown", intervalMin: null, at: null, report: null, ...beat },
     ...over,
   };
@@ -260,4 +272,77 @@ test("isBeating: true only when on, not paused, and the cache is not cold", () =
   const stopped = live({ enabled: false, stopped: { at: NOW - MIN, why: "x" } });
   assert.equal(describeStatus(status({ live: stopped, ...base }), NOW).isBeating, false);
   assert.equal(describeStatus(status({ live: live({ enabled: false }), ...base }), NOW).isBeating, false);
+});
+
+// What cachebeat publishes under warm.<id>: the beat count and when the cache was last warm. It outlives the Claude process.
+test("a resumed session whose cache the old process kept warm is not shown cold (the 0 beats / cache cold report)", () => {
+  // 65 minutes since the last request, but beats kept the cache warm until a minute ago; the new process only waits for the next turn
+  const s = status({
+    live: live({ paused: true, intervalMin: 4 }),
+    ttl: "5m",
+    lastRequestAt: NOW - 65 * MIN,
+    warm: { beats: 15, at: NOW - MIN },
+    beat: { state: "on", intervalMin: 4, at: NOW - 30 * MIN, report: { at: NOW - 30 * MIN, beats: 0, nextIn: null } },
+  });
+  const d = describeStatus(s, NOW);
+  assert.equal(d.label, "5m \u00b7 4m");
+  assert.equal(d.estimate.phase, "warm");
+  assert.equal(d.estimate.expiresAt, NOW + 4 * MIN);
+  assert.equal(d.row, "on, waits for your next turn");
+  assert.equal(d.beats, 15);
+  assert.equal(d.lastWarmAt, NOW - MIN);
+  assert.equal(d.report, null); // this process's own "0 beats" must not stand against the carried count
+  const later = describeStatus(s, NOW + 5 * MIN);
+  assert.equal(later.label, "cache cold");
+});
+
+test("a warm time older than the last request never pulls the lapse back, and no warm record changes nothing", () => {
+  const s = status({ live: live({ paused: true }), ttl: "5m", lastRequestAt: NOW - 2 * MIN, warm: { beats: 2, at: NOW - 20 * MIN } });
+  assert.equal(describeStatus(s, NOW).estimate.expiresAt, NOW + 3 * MIN);
+  assert.equal(describeStatus(s, NOW).lastWarmAt, NOW - 2 * MIN);
+  const bare = describeStatus(status({ live: live({ paused: true }), ttl: "5m", lastRequestAt: NOW - 2 * MIN }), NOW);
+  assert.equal(bare.beats, null);
+  assert.equal(bare.lastWarmAt, NOW - 2 * MIN);
+});
+
+test("a warm record with no request in the transcript still estimates the cache", () => {
+  const s = status({ live: live({ paused: true }), ttl: "5m", lastRequestAt: null, warm: { beats: 1, at: NOW - 2 * MIN } });
+  assert.equal(describeStatus(s, NOW).label, "5m \u00b7 3m");
+  assert.equal(describeStatus(status({ live: live(), ttl: "5m", lastRequestAt: null, warm: { beats: 0, at: null } }), NOW).label, "cache ?");
+});
+
+test("warm record and no live record: the Claude process is gone, no beats can happen, and the pill says so", () => {
+  const warm = status({ ttl: "5m", lastRequestAt: NOW - 65 * MIN, warm: { beats: 15, at: NOW - 2 * MIN } });
+  const d = describeStatus(warm, NOW);
+  assert.equal(d.beat, "gone");
+  assert.equal(d.row, "Claude process is gone: no beats until your next message");
+  assert.equal(d.label, "no beats \u00b7 3m");
+  assert.equal(d.estimate.phase, "warm");
+  assert.equal(d.estimate.nextBeatAt, null);
+  assert.equal(d.isBeating, false);
+  assert.equal(d.processGone, true);
+  const cold = describeStatus(warm, NOW + 10 * MIN);
+  assert.equal(cold.label, "cache cold");
+  assert.equal(cold.estimate.phase, "cold");
+  // a live record beside the warm one means a process is there
+  assert.equal(describeStatus({ ...warm, live: live({ paused: true }) }, NOW).processGone, false);
+  // no warm record: nothing says the process was ever there, so nothing is claimed
+  assert.equal(describeStatus(status({ ttl: "5m" }), NOW).processGone, false);
+});
+
+test("a session whose process is gone is never sent a background /cachebeat, which would resume it", () => {
+  const base = status({ beat: { state: "unknown", intervalMin: null, at: null, report: null } });
+  assert.equal(shouldSyncOnce(base), true);
+  assert.equal(shouldSyncOnce({ ...base, warm: { beats: 1, at: NOW } }), false);
+  assert.equal(shouldSyncOnce({ ...base, live: live() }), false);
+});
+
+test("warmFromStore validates the record and the key", () => {
+  const rec = { v: 1, beats: 3, at: 7, updatedAt: 9 };
+  assert.deepEqual(warmFromStore({ "warm.S1": rec }, "S1"), { beats: 3, at: 7, updatedAt: 9 });
+  assert.deepEqual(warmFromStore({ "warm.S1": { ...rec, at: null } }, "S1"), { beats: 3, at: null, updatedAt: 9 });
+  assert.equal(warmFromStore({ "warm.S1": rec }, "S2"), null);
+  assert.equal(warmFromStore({ "warm.S1": { ...rec, v: 2 } }, "S1"), null);
+  assert.equal(warmFromStore({ "warm.S1": { ...rec, beats: "3" } }, "S1"), null);
+  assert.equal(warmFromStore(null, "S1"), null);
 });

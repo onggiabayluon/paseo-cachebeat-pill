@@ -1,5 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
-import { cacheStatusRpc, describe, type CacheStatus } from "../shared/status.ts";
+import { cacheStatusRpc, describe, shouldSyncOnce, type CacheStatus } from "../shared/status.ts";
 import { HeartFilled, HeartOutline } from "./heart.tsx";
 import { takeQueuedCommand } from "./pending.ts";
 import { CachePopover } from "./popover.tsx";
@@ -53,13 +53,7 @@ export function contributeCachePills(client: PluginClientContext): () => void {
    */
   function syncOnce(agentId: string, status: CacheStatus): void {
     const key = `${agentId}:${status.sessionId}`;
-    const needed =
-      status.live === null &&
-      status.supported &&
-      status.cachebeatLoaded &&
-      status.beat.state === "unknown" &&
-      status.defaultOn !== null &&
-      status.lastRequestAt !== null;
+    const needed = shouldSyncOnce(status);
     if (!needed || agentStatus.get(agentId) !== "idle" || synced.has(key)) return;
     synced.add(key);
     client.paseo.agents

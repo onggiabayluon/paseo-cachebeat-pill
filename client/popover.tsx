@@ -151,6 +151,10 @@ export function CachePopover(props: PluginButtonContentProps) {
       <Row k="Cache lifetime" v={status.ttl ?? "unknown"} />
       <Row k="Cached context" v={status.cachedTokens === null ? "unknown" : `${formatTokens(status.cachedTokens)} tokens`} />
       <Row k="Last request" v={last === null ? "none yet" : `${formatDuration(now - last)} ago (${formatClock(last)})`} />
+      {view.lastWarmAt !== null && (last === null || view.lastWarmAt > last) ? (
+        <Row k="Cache last warm" v={`${formatDuration(now - view.lastWarmAt)} ago (${formatClock(view.lastWarmAt)}, by a beat)`} />
+      ) : null}
+      {view.beats !== null ? <Row k="Beats so far" v={String(view.beats)} /> : null}
       <View style={styles.rule} />
       <Row k="Cachebeat" v={view.row} />
       {est.nextBeatAt !== null ? (
@@ -181,6 +185,9 @@ export function CachePopover(props: PluginButtonContentProps) {
           <Action key={minutes} id={`i${minutes}`} label={`${minutes}m`} text={`/cachebeat ${minutes}`} />
         ))}
       </View>
+      {view.processGone ? (
+        <Text style={styles.hint}>Paseo stopped this agent's Claude process while it was idle. Any message or button here starts it again, and beats resume after your next turn.</Text>
+      ) : null}
       <Text style={styles.hint}>Times are estimates; Sync exact state asks cachebeat. API list prices.</Text>
       {note ? <Text style={styles.hint}>{note}</Text> : null}
     </View>

@@ -1,13 +1,14 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { cacheStatusRpc, type CacheStatus } from "./shared/status.ts";
 import { TranscriptCache, pickSessionId } from "./server/sessions.ts";
-import { findTranscript, forgetScan, readCacheStatus, readDefaultOn, readLive, readStop } from "./server/transcript.ts";
+import { findTranscript, forgetScan, readCacheStatus, readDefaultOn, readLive, readStop, readWarm } from "./server/transcript.ts";
 
 const EMPTY: Omit<CacheStatus, "supported" | "reason"> = {
   defaultOn: null,
   stop: null,
   sessionId: null,
   live: null,
+  warm: null,
   cachebeatLoaded: false,
   model: null,
   ttl: null,
@@ -37,8 +38,9 @@ export default function contribute(server: PluginServerContext) {
       return { supported: false, reason: "cachebeat is not loaded in this session: type /reload-plugins in this chat", ...EMPTY, sessionId };
     }
     const live = await readLive(path, sessionId);
-    const stop = live === null ? await readStop(agent.cwd) : null;
-    return { supported: true, defaultOn: await readDefaultOn(path), stop, sessionId, live, ...status };
+    const warm = await readWarm(path, sessionId);
+    const stop = live === null && warm === null ? await readStop(agent.cwd) : null;
+    return { supported: true, defaultOn: await readDefaultOn(path), stop, sessionId, live, warm, ...status };
   });
 
   return () => transcripts.clear();
